@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: transmetro-bagq-api
+    env: node
+    buildCommand: npm install
+    startCommand: node index.js
+    envVars:
+      - key: SUPABASE_URL
+        value: https://recautojnlgomwbzdtrr.supabase.co
+      - key: SUPABASE_KEY
+        value: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJlY2F1dG9qbmxnb213YnpkdHJyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk4MjY3NTEsImV4cCI6MjA5NTQwMjc1MX0.w8bWqNMA6qAQrkR3-Ik8mOFFdwPMeyLeclKOsZaXjl4
+      - key: PORT
+        value: 3000
