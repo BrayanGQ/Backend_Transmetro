@@ -2,6 +2,18 @@ const express = require('express');
 const router  = express.Router();
 const sb      = require('../db');
 
+// Audit helper — registra operaciones criticas (RNF-08)
+async function audit(idUsuario, accion, tabla, idRegistro, detalle) {
+  try {
+    await sb.from('log_auditoria').insert({
+      id_usuario: idUsuario ?? null, accion, tabla,
+      id_registro: String(idRegistro ?? ''),
+      detalle: detalle ? JSON.stringify(detalle) : null,
+      fecha: new Date().toISOString(),
+    });
+  } catch (_) {}
+}
+
 // ── MUNICIPALIDADES ───────────────────────────────────────────────────────
 router.get('/municipalidades', async (req, res) => {
   const { data, error } = await sb.from('municipalidad').select('*').order('nombre');
@@ -98,6 +110,42 @@ router.get('/lineas/:id/estaciones', async (req, res) => {
 
   const totalKm = data?.reduce((s, x) => s + (x.distancia_anterior ?? 0), 0).toFixed(2);
   res.json({ estaciones: data, total_km: parseFloat(totalKm) });
+});
+
+// Agregar estacion a una linea con orden y distancia (RF-06 / RF-07)
+router.post('/lineas/:id/estaciones', async (req, res) => {
+  const { id_estacion, orden, distancia_anterior } = req.body;
+  if (!id_estacion) return res.status(400).json({ error: 'id_estacion es requerido' });
+
+  // Verificar que no exista ya en esta linea
+  const { data: existe } = await sb.from('linea_estacion')
+    .select('id_linea').eq('id_linea', req.params.id).eq('id_estacion', id_estacion).single();
+  if (existe) return res.status(400).json({ error: 'Esta estacion ya pertenece a la linea' });
+
+  const { data, error } = await sb.from('linea_estacion')
+    .insert({ id_linea: req.params.id, id_estacion, orden: orden ?? 1, distancia_anterior: distancia_anterior ?? 0 })
+    .select().single();
+  if (error) return res.status(500).json({ error: error.message });
+  res.status(201).json(data);
+});
+
+// Actualizar orden y distancia de una estacion en la linea (RF-07)
+router.put('/lineas/:id/estaciones/:idEst', async (req, res) => {
+  const { orden, distancia_anterior } = req.body;
+  const { data, error } = await sb.from('linea_estacion')
+    .update({ orden, distancia_anterior })
+    .eq('id_linea', req.params.id).eq('id_estacion', req.params.idEst)
+    .select().single();
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// Quitar estacion de una linea (RF-06)
+router.delete('/lineas/:id/estaciones/:idEst', async (req, res) => {
+  const { error } = await sb.from('linea_estacion')
+    .delete().eq('id_linea', req.params.id).eq('id_estacion', req.params.idEst);
+  if (error) return res.status(500).json({ error: error.message });
+  res.json({ message: 'Estacion removida de la linea' });
 });
 
 // ── ESTACIONES ────────────────────────────────────────────────────────────
@@ -326,8 +374,10 @@ router.post('/usuarios', async (req, res) => {
   // Verificar que el correo no exista
   const { data: existe } = await sb.from('usuario').select('id_usuario').eq('correo', correo).single();
   if (existe) return res.status(400).json({ error: 'Ya existe un usuario con ese correo' });
+  // Hash de la contraseña antes de guardar (RNF-03)
+  const passwordHash = await bcrypt.hash(password, SALT);
   const { data, error } = await sb.from('usuario')
-    .insert({ nombre, correo, password, rol, id_estacion: rol === 'operador' ? (id_estacion || null) : null })
+    .insert({ nombre, correo, password: passwordHash, rol, id_estacion: rol === 'operador' ? (id_estacion || null) : null })
     .select('id_usuario, nombre, correo, rol, id_estacion, estacion(nombre)').single();
   if (error) return res.status(500).json({ error: error.message });
   res.status(201).json(data);
@@ -341,7 +391,11 @@ router.put('/usuarios/:id', async (req, res) => {
     nombre, correo, rol,
     id_estacion: rol === 'operador' ? (id_estacion || null) : null,
   };
-  if (password && password.trim() !== '') campos.password = password;
+  // Solo hashear y actualizar si se envió una nueva contraseña
+  if (password && password.trim() !== '') {
+    const bcrypt = require('bcryptjs');
+    campos.password = await bcrypt.hash(password.trim(), 10);
+  }
   const { data, error } = await sb.from('usuario')
     .update(campos).eq('id_usuario', req.params.id)
     .select('id_usuario, nombre, correo, rol, id_estacion, estacion(nombre)').single();
@@ -353,4 +407,34 @@ router.delete('/usuarios/:id', async (req, res) => {
   const { error } = await sb.from('usuario').delete().eq('id_usuario', req.params.id);
   if (error) return res.status(500).json({ error: error.message });
   res.json({ message: 'Usuario eliminado' });
+});
+
+// ── AUDITORIA (RNF-08) ────────────────────────────────────────────────────
+// Registra una accion en la tabla log_auditoria
+// Se llama desde los endpoints críticos
+async function audit(idUsuario, accion, tabla, idRegistro, detalle = '') {
+  try {
+    await sb.from('log_auditoria').insert({
+      id_usuario:   idUsuario ?? null,
+      accion,
+      tabla,
+      id_registro:  String(idRegistro ?? ''),
+      detalle:      detalle ? JSON.stringify(detalle) : null,
+      fecha:        new Date().toISOString(),
+    });
+  } catch (_) { /* no bloquear si falla el log */ }
+}
+module.exports.audit = audit;
+
+router.get('/auditoria', async (req, res) => {
+  const { tabla, limit = 100 } = req.query;
+  let q = sb
+    .from('log_auditoria')
+    .select('*, usuario(nombre, correo)')
+    .order('fecha', { ascending: false })
+    .limit(parseInt(limit));
+  if (tabla) q = q.eq('tabla', tabla);
+  const { data, error } = await q;
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data ?? []);
 });
